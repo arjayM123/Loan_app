@@ -11,6 +11,7 @@ $db = Database::getInstance()->getConnection();
 $success = '';
 $error = '';
 $loan_id = isset($_GET['loan_id']) ? intval($_GET['loan_id']) : 0;
+$today_date = (new DateTimeImmutable('today', new DateTimeZone('Asia/Manila')))->format('Y-m-d');
 if (empty($_SESSION['manage_payments_csrf'])) {
     $_SESSION['manage_payments_csrf'] = bin2hex(random_bytes(32));
 }
@@ -91,26 +92,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['reschedule_payments']
         $error = 'Choose a valid application start date.';
     } else {
         try {
-            $stmt = $db->prepare('SELECT payment_day FROM loan_applications WHERE id = ?');
-            $stmt->execute([$loan_id]);
-            $schedule_loan = $stmt->fetch(PDO::FETCH_ASSOC);
-            if (!$schedule_loan) {
-                throw new RuntimeException('Loan not found.');
-            }
-
-            $stmt = $db->prepare('SELECT id, payment_number FROM payment_schedule WHERE loan_id = ? ORDER BY payment_number');
+            $db->beginTransaction();
+            $stmt = $db->prepare('SELECT id, payment_number FROM payment_schedule WHERE loan_id = ? ORDER BY payment_number FOR UPDATE');
             $stmt->execute([$loan_id]);
             $schedule_rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
             if (!$schedule_rows) {
                 throw new RuntimeException('There is no payment schedule to move.');
             }
 
-            $payment_day = max(1, min(31, (int) $schedule_loan['payment_day']));
+            $stmt = $db->prepare('SELECT payment_day FROM loan_applications WHERE id = ? FOR UPDATE');
+            $stmt->execute([$loan_id]);
+            $saved_day = $stmt->fetchColumn();
+            if ($saved_day === false) {
+                throw new RuntimeException('Loan not found.');
+            }
+
+            $payment_day = max(1, min(31, (int) $saved_day));
             $reset_sql = $reset_statuses ? ", status = 'pending', paid_date = NULL" : '';
             $update_schedule = $db->prepare('UPDATE payment_schedule SET due_date = ?' . $reset_sql . ' WHERE id = ?');
             $base_month = $start_date->modify('first day of this month');
 
-            $db->beginTransaction();
             if ($reset_statuses) {
                 $stmt = $db->prepare("UPDATE loan_applications SET application_date = ?, status = 'approved' WHERE id = ?");
             } else {
@@ -204,6 +205,62 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['update_payment'])) {
     }
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['change_all_due_days'])) {
+    $posted_loan_id = filter_var($_POST['loan_id'] ?? null, FILTER_VALIDATE_INT);
+    $csrf_token = $_POST['csrf_token'] ?? '';
+    $due_day = filter_var($_POST['due_day'] ?? null, FILTER_VALIDATE_INT, [
+        'options' => ['min_range' => 1, 'max_range' => 31],
+    ]);
+
+    if (!is_string($csrf_token) || !hash_equals($_SESSION['manage_payments_csrf'], $csrf_token)) {
+        $error = 'This form expired. Reload the page and try again.';
+    } elseif ($loan_id < 1 || $posted_loan_id !== $loan_id) {
+        $error = 'Choose a valid loan.';
+    } elseif ($due_day === false) {
+        $error = 'Choose a due day from 1 to 31.';
+    } else {
+        try {
+            $db->beginTransaction();
+            $stmt = $db->prepare('SELECT id, due_date, status FROM payment_schedule WHERE loan_id = ? ORDER BY payment_number FOR UPDATE');
+            $stmt->execute([$loan_id]);
+            $schedule_rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            if (!$schedule_rows) {
+                $db->rollBack();
+                $error = 'This loan has no installments to update.';
+            } else {
+                $update_schedule = $db->prepare('UPDATE payment_schedule SET due_date = ?, status = ? WHERE id = ? AND loan_id = ?');
+                foreach ($schedule_rows as $schedule_row) {
+                    $due_date = DateTimeImmutable::createFromFormat('!Y-m-d', $schedule_row['due_date']);
+                    if ($due_date === false || $due_date->format('Y-m-d') !== $schedule_row['due_date']) {
+                        throw new RuntimeException('An installment has an invalid scheduled date.');
+                    }
+                    $new_due_date = $due_date->setDate(
+                        (int) $due_date->format('Y'),
+                        (int) $due_date->format('m'),
+                        min($due_day, (int) $due_date->format('t'))
+                    )->format('Y-m-d');
+                    $status = $schedule_row['status'];
+                    if ($status !== 'paid') {
+                        $status = $new_due_date < $today_date ? 'overdue' : 'pending';
+                    }
+                    $update_schedule->execute([$new_due_date, $status, $schedule_row['id'], $loan_id]);
+                }
+
+                $stmt = $db->prepare('UPDATE loan_applications SET payment_day = ? WHERE id = ?');
+                $stmt->execute([$due_day, $loan_id]);
+                $db->commit();
+                $success = 'Due day updated for all installments.';
+            }
+        } catch (Throwable $e) {
+            if ($db->inTransaction()) {
+                $db->rollBack();
+            }
+            error_log('Loan due day update failed: ' . $e->getMessage());
+            $error = 'The due day could not be updated. Please try again.';
+        }
+    }
+}
+
 if ($loan_id > 0) {
     // Get loan details
     $stmt = $db->prepare("SELECT la.*, COALESCE(u.full_name, la.applicant_name) as user_name
@@ -239,7 +296,7 @@ if ($loan_id > 0) {
         } elseif ($payment['status'] === 'pending') {
             $pending_payments++;
             // Check if overdue
-            if (strtotime($payment['due_date']) < time()) {
+            if ($payment['due_date'] < $today_date) {
                 $overdue_payments++;
             }
         } elseif ($payment['status'] === 'overdue') {
@@ -291,32 +348,37 @@ if ($loan_id > 0) {
             </div>
         </div>
 
-        <div class="card border-0 shadow-sm p-4 mb-4" id="scheduleDateSettings">
-            <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-start gap-2 mb-3">
-                <div>
-                    <h5 class="mb-1"><i class="bi bi-calendar2-range me-2"></i>Move Payment Schedule</h5>
-                    <p class="text-muted small mb-0">Set a new application start date and recalculate installment dates.</p>
+        <div class="row g-3 mb-4">
+            <div class="col-12<?php echo $total_payments > 0 ? ' col-md-6' : ''; ?>">
+                <div class="card border-0 shadow-sm p-3 p-lg-4 h-100" id="scheduleDateSettings">
+                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+                        <h5 class="mb-0"><i class="bi bi-calendar2-range me-2"></i>Edit Payment Start Date</h5>
+                        <span class="badge bg-light text-dark border">Start date: <?php echo date('M d, Y', strtotime($loan['application_date'])); ?></span>
+                    </div>
+                    <form method="POST" class="mt-auto" id="rescheduleScheduleForm">
+                        <input type="hidden" name="loan_id" value="<?php echo $loan_id; ?>">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($_SESSION['manage_payments_csrf'], ENT_QUOTES, 'UTF-8'); ?>">
+                        <input type="hidden" name="reschedule_payments" value="1">
+                        <label class="form-label fw-semibold" for="applicationStartDate">New application start date</label>
+                        <input type="date" class="form-control" id="applicationStartDate" name="application_start_date" value="<?php echo htmlspecialchars(substr($loan['application_date'], 0, 10), ENT_QUOTES, 'UTF-8'); ?>" required>
+                    </form>
                 </div>
-                <span class="badge bg-light text-dark border">Start date: <?php echo date('M d, Y', strtotime($loan['application_date'])); ?></span>
             </div>
-            <form method="POST" class="row g-3 align-items-end" id="rescheduleScheduleForm">
-                <input type="hidden" name="loan_id" value="<?php echo $loan_id; ?>">
-                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($_SESSION['manage_payments_csrf'], ENT_QUOTES, 'UTF-8'); ?>">
-                <input type="hidden" name="reschedule_payments" value="1">
-                <div class="col-12 col-md-5">
-                    <label class="form-label fw-semibold" for="applicationStartDate">New application start date</label>
-                    <input type="date" class="form-control" id="applicationStartDate" name="application_start_date" value="<?php echo htmlspecialchars(substr($loan['application_date'], 0, 10), ENT_QUOTES, 'UTF-8'); ?>" required>
-                </div>
-                <div class="col-12 col-md-4">
-                    <div class="form-check mb-2">
-                        <input class="form-check-input" type="checkbox" id="resetStatuses" name="reset_statuses" value="1">
-                        <label class="form-check-label" for="resetStatuses">Also reset all payments to pending</label>
+
+            <?php if ($total_payments > 0): ?>
+                <div class="col-12 col-md-6">
+                    <div class="card border-0 shadow-sm p-3 p-lg-4 h-100">
+                        <h5 class="mb-3"><i class="bi bi-calendar-event me-2"></i>Change Due Day</h5>
+                        <form method="POST" class="mt-auto" id="changeAllDueDaysForm">
+                            <input type="hidden" name="loan_id" value="<?php echo $loan_id; ?>">
+                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($_SESSION['manage_payments_csrf'], ENT_QUOTES, 'UTF-8'); ?>">
+                            <input type="hidden" name="change_all_due_days" value="1">
+                            <label class="form-label fw-semibold" for="newDueDay">New due day (1–31)</label>
+                            <input type="number" class="form-control" id="newDueDay" name="due_day" min="1" max="31" step="1" required>
+                        </form>
                     </div>
                 </div>
-                <div class="col-12">
-                    <small class="text-muted">The first installment is due one month after the start date, then monthly on the loan's saved payment day. Payment amounts and history are kept.</small>
-                </div>
-            </form>
+            <?php endif; ?>
         </div>
 
         <div class="alert alert-warning d-flex align-items-start gap-2 shadow-sm" role="note">
@@ -363,7 +425,7 @@ if ($loan_id > 0) {
                     <?php foreach ($display_payments as $payment): ?>
                         <?php
                         $display_status = $payment['status'];
-                        if ($display_status !== 'paid' && strtotime($payment['due_date']) < time()) {
+                        if ($display_status !== 'paid' && $payment['due_date'] < $today_date) {
                             $display_status = 'overdue';
                         }
                         $status_badge = [
@@ -460,15 +522,16 @@ if ($loan_id > 0) {
         <a class="btn btn-outline-secondary" href="loan_details.php?id=<?php echo $loan_id; ?>" aria-label="Back to loan details" title="Back to loan details">
             <i class="bi bi-arrow-left"></i>
         </a>
-        <a class="btn btn-primary" href="payment_history.php?loan_id=<?php echo $loan_id; ?>" aria-label="Payment history" title="Payment history">
-            <i class="bi bi-clock-history"></i>
-        </a>
-        <a class="btn btn-outline-primary" href="#scheduleDateSettings" aria-label="Move payment schedule" title="Move payment schedule">
-            <i class="bi bi-calendar2-range"></i>
-        </a>
+
+
         <button class="btn btn-warning" type="submit" form="rescheduleScheduleForm" aria-label="Save schedule date" title="Save schedule date">
             <i class="bi bi-calendar2-check"></i>
         </button>
+        <?php if ($total_payments > 0): ?>
+            <button class="btn btn-primary" type="submit" form="changeAllDueDaysForm" aria-label="Save due day for all installments" title="Save due day for all installments">
+                <i class="bi bi-calendar-event" aria-hidden="true"></i>
+            </button>
+        <?php endif; ?>
         <form method="POST" class="payment-bulk-action" data-confirm="Mark every installment as paid?">
             <input type="hidden" name="loan_id" value="<?php echo $loan_id; ?>">
             <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($_SESSION['manage_payments_csrf'], ENT_QUOTES, 'UTF-8'); ?>">
@@ -483,6 +546,9 @@ if ($loan_id > 0) {
                 <i class="bi bi-arrow-counterclockwise"></i>
             </button>
         </form>
+                <a class="btn btn-primary" href="payment_history.php?loan_id=<?php echo $loan_id; ?>" aria-label="Payment history" title="Payment history">
+            <i class="bi bi-clock-history"></i>
+        </a>
     </div>
 
     <!-- Hidden form for status updates -->

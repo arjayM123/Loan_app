@@ -2,8 +2,21 @@
 require_once '../Loan-system/config.php';
 require_once 'admin_layout.php';
 
+$upcoming_only = ($_GET['section'] ?? '') === 'upcoming';
+if ($upcoming_only) {
+    header('Cache-Control: private, no-store');
+}
+
 if (!isLoggedIn() || !isAdmin()) {
+    if ($upcoming_only) {
+        http_response_code(403);
+        return;
+    }
     redirect('../Loan-system/login.php');
+}
+
+if ($upcoming_only) {
+    session_write_close();
 }
 
 $db = Database::getInstance()->getConnection();
@@ -34,6 +47,132 @@ $get_installment_breakdown = static function (array $loan, int $payment_number):
         'monthly_payment_cents' => $monthly_payment_cents
     ];
 };
+
+// Show unpaid installments from today through the end of the current month.
+$today = new DateTimeImmutable('today', new DateTimeZone('Asia/Manila'));
+$next_month_start = $today->modify('first day of next month');
+$stmt = $db->prepare("SELECT la.id AS loan_id, ps.payment_number, ps.due_date, ps.status, ps.amount AS payment_amount,
+                             la.applicant_name,
+                             la.loan_amount, la.interest_rate, la.loan_term,
+                             COALESCE(NULLIF(UPPER(la.currency), ''), 'PHP') AS currency
+                      FROM payment_schedule ps
+                      INNER JOIN loan_applications la ON la.id = ps.loan_id
+                      WHERE ps.due_date >= ?
+                        AND ps.due_date < ?
+                        AND ps.status <> 'paid'
+                        AND la.status = 'approved'
+                      ORDER BY ps.due_date ASC, la.applicant_name ASC, ps.payment_number ASC");
+$stmt->execute([$today->format('Y-m-d'), $next_month_start->format('Y-m-d')]);
+$upcoming_schedule = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$upcoming_loan_ids = array_unique(array_map('intval', array_column($upcoming_schedule, 'loan_id')));
+$upcoming_loan_count = count($upcoming_loan_ids);
+$upcoming_totals = [
+    'PHP' => ['capital_cents' => 0, 'interest_cents' => 0, 'payment_cents' => 0],
+    'SGD' => ['capital_cents' => 0, 'interest_cents' => 0, 'payment_cents' => 0]
+];
+foreach ($upcoming_schedule as $upcoming_payment) {
+    $upcoming_currency = strtoupper($upcoming_payment['currency'] ?? 'PHP');
+    if (!isset($upcoming_totals[$upcoming_currency])) {
+        continue;
+    }
+    $upcoming_breakdown = $get_installment_breakdown($upcoming_payment, (int) $upcoming_payment['payment_number']);
+    $upcoming_totals[$upcoming_currency]['capital_cents'] += $upcoming_breakdown['monthly_principal_cents'];
+    $upcoming_totals[$upcoming_currency]['interest_cents'] += $upcoming_breakdown['monthly_interest_cents'];
+    $upcoming_totals[$upcoming_currency]['payment_cents'] += $upcoming_breakdown['monthly_payment_cents'];
+}
+
+ob_start();
+?>
+<?php foreach (['PHP', 'SGD'] as $currency): ?>
+    <div class="dashboard-currency-summary <?php echo $currency === 'SGD' ? 'mt-2' : ''; ?>">
+        <div class="dashboard-currency-title"><?php echo $currency; ?> upcoming</div>
+        <div class="d-flex justify-content-between align-items-center small dashboard-summary-row">
+            <span class="text-muted">Capital due</span>
+            <span><?php echo $currency . ' ' . number_format($upcoming_totals[$currency]['capital_cents'] / 100, 2); ?></span>
+        </div>
+        <div class="d-flex justify-content-between align-items-center small dashboard-summary-row">
+            <span class="text-muted">Interest due</span>
+            <span><?php echo $currency . ' ' . number_format($upcoming_totals[$currency]['interest_cents'] / 100, 2); ?></span>
+        </div>
+        <div class="d-flex justify-content-between align-items-center dashboard-summary-total">
+            <span class="text-muted">Total due</span>
+            <strong class="text-dark"><?php echo $currency . ' ' . number_format($upcoming_totals[$currency]['payment_cents'] / 100, 2); ?></strong>
+        </div>
+    </div>
+<?php endforeach; ?>
+<?php
+$upcoming_totals_html = trim(ob_get_clean());
+
+ob_start();
+?>
+<div class="dashboard-panel-header mb-3">
+    <h2><i class="bi bi-calendar2-week me-2"></i>Upcoming payments</h2>
+    <span class="dashboard-count-chip"><?php echo number_format($upcoming_loan_count); ?> loans · <?php echo number_format(count($upcoming_schedule)); ?> installments</span>
+</div>
+<?php if (count($upcoming_schedule) > 0): ?>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0 dashboard-table">
+            <thead>
+                <tr>
+                    <th>Due Date</th>
+                    <th>Days Left</th>
+                    <th>Customer</th>
+                    <th>Installment</th>
+                    <th class="text-end">Payment</th>
+                    <th>Status</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php foreach ($upcoming_schedule as $payment): ?>
+                    <?php
+                    $breakdown = $get_installment_breakdown($payment, (int) $payment['payment_number']);
+                    $payment_due_date = new DateTimeImmutable($payment['due_date'], $today->getTimezone());
+                    $days_until_due = $today->diff($payment_due_date->setTime(0, 0))->days;
+                    $days_left_label = match ($days_until_due) {
+                        0 => 'Today',
+                        1 => '1 day',
+                        default => $days_until_due . ' days',
+                    };
+                    if ($payment['status'] === 'overdue') {
+                        $display_status = 'Overdue';
+                        $display_status_class = 'text-bg-danger';
+                    } elseif ($days_until_due <= 3) {
+                        $display_status = 'Near Due Date';
+                        $display_status_class = 'text-bg-warning';
+                    } else {
+                        $display_status = ucfirst($payment['status']);
+                        $display_status_class = 'text-bg-secondary';
+                    }
+                    ?>
+                    <tr>
+                        <td><?php echo $payment_due_date->format('M d, Y'); ?></td>
+                        <td><?php echo $days_left_label; ?></td>
+                        <td><?php echo htmlspecialchars($payment['applicant_name'], ENT_QUOTES, 'UTF-8'); ?></td>
+                        <td>Payment <?php echo (int) $payment['payment_number']; ?></td>
+                        <td class="text-end fw-semibold"><?php echo htmlspecialchars($payment['currency'], ENT_QUOTES, 'UTF-8'); ?> <?php echo number_format($breakdown['monthly_payment_cents'] / 100, 2); ?></td>
+                        <td><span class="badge <?php echo $display_status_class; ?>"><?php echo htmlspecialchars($display_status, ENT_QUOTES, 'UTF-8'); ?></span></td>
+                    </tr>
+                <?php endforeach; ?>
+            </tbody>
+        </table>
+    </div>
+<?php else: ?>
+    <div class="dashboard-empty-state">
+        <span><i class="bi bi-calendar-check"></i></span>
+        <strong>No upcoming payments this month</strong>
+    </div>
+<?php endif; ?>
+<?php
+$upcoming_payments_html = trim(ob_get_clean());
+
+if ($upcoming_only) {
+    header('Content-Type: application/json; charset=UTF-8');
+    echo json_encode([
+        'totals' => $upcoming_totals_html,
+        'payments' => $upcoming_payments_html,
+    ], JSON_THROW_ON_ERROR);
+    return;
+}
 
 // Collection totals by currency. Keep PHP and SGD separate rather than adding unlike currencies.
 $financial_summary = [
@@ -93,44 +232,8 @@ foreach ($financial_summary as &$currency_totals) {
 }
 unset($currency_totals);
 
-// Show unpaid installments due from today through the end of the next calendar month.
-$today = new DateTimeImmutable('today', new DateTimeZone('Asia/Manila'));
-$upcoming_start = $today;
-$next_month = $today->modify('first day of next month');
-$upcoming_end = $next_month->modify('last day of this month');
-$upcoming_period_label = $upcoming_start->format('M j') . ' – ' . $upcoming_end->format('M j, Y');
-$stmt = $db->prepare("SELECT la.id AS loan_id, ps.payment_number, ps.due_date, ps.status, ps.amount AS payment_amount,
-                             la.applicant_name,
-                             la.loan_amount, la.interest_rate, la.loan_term,
-                             COALESCE(NULLIF(UPPER(la.currency), ''), 'PHP') AS currency
-                      FROM payment_schedule ps
-                      INNER JOIN loan_applications la ON la.id = ps.loan_id
-                      WHERE ps.due_date BETWEEN ? AND ?
-                        AND ps.status <> 'paid'
-                        AND la.status = 'approved'
-                      ORDER BY ps.due_date ASC, la.applicant_name ASC, ps.payment_number ASC");
-$stmt->execute([$upcoming_start->format('Y-m-d'), $upcoming_end->format('Y-m-d')]);
-$upcoming_schedule = $stmt->fetchAll(PDO::FETCH_ASSOC);
-$upcoming_loan_ids = array_unique(array_map('intval', array_column($upcoming_schedule, 'loan_id')));
-$upcoming_loan_count = count($upcoming_loan_ids);
-$upcoming_totals = [
-    'PHP' => ['capital_cents' => 0, 'interest_cents' => 0, 'payment_cents' => 0],
-    'SGD' => ['capital_cents' => 0, 'interest_cents' => 0, 'payment_cents' => 0]
-];
-foreach ($upcoming_schedule as $upcoming_payment) {
-    $upcoming_currency = strtoupper($upcoming_payment['currency'] ?? 'PHP');
-    if (!isset($upcoming_totals[$upcoming_currency])) {
-        continue;
-    }
-    $upcoming_breakdown = $get_installment_breakdown($upcoming_payment, (int) $upcoming_payment['payment_number']);
-    $upcoming_totals[$upcoming_currency]['capital_cents'] += $upcoming_breakdown['monthly_principal_cents'];
-    $upcoming_totals[$upcoming_currency]['interest_cents'] += $upcoming_breakdown['monthly_interest_cents'];
-    $upcoming_totals[$upcoming_currency]['payment_cents'] += $upcoming_breakdown['monthly_payment_cents'];
-}
-
 // Build six months of paid-installment totals, keeping currencies separate.
 $trend_start = $today->modify('first day of this month')->modify('-5 months');
-$trend_end = $today->modify('first day of next month');
 $collection_trend = ['labels' => [], 'keys' => [], 'PHP' => [], 'SGD' => []];
 for ($month_offset = 0; $month_offset < 6; $month_offset++) {
     $trend_month = $trend_start->modify('+' . $month_offset . ' months');
@@ -151,7 +254,7 @@ $trend_stmt = $db->prepare("SELECT DATE_FORMAT(ps.paid_date, '%Y-%m') AS month_k
                               AND la.status IN ('approved', 'completed')
                             GROUP BY DATE_FORMAT(ps.paid_date, '%Y-%m'),
                                      COALESCE(NULLIF(UPPER(la.currency), ''), 'PHP')");
-$trend_stmt->execute([$trend_start->format('Y-m-d'), $trend_end->format('Y-m-d')]);
+$trend_stmt->execute([$trend_start->format('Y-m-d'), $next_month_start->format('Y-m-d')]);
 foreach ($trend_stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
     $trend_index = array_search($row['month_key'], $collection_trend['keys'], true);
     if ($trend_index !== false && isset($collection_trend[$row['currency']])) {
@@ -275,23 +378,7 @@ $recent_loans = $stmt->fetchAll(PDO::FETCH_ASSOC);
                                     </div>
                                 <?php endforeach; ?>
                             <?php elseif ($metric === 'upcoming'): ?>
-                                <?php foreach (['PHP', 'SGD'] as $currency): ?>
-                                    <div class="dashboard-currency-summary <?php echo $currency === 'SGD' ? 'mt-2' : ''; ?>">
-                                        <div class="dashboard-currency-title"><?php echo $currency; ?> upcoming</div>
-                                        <div class="d-flex justify-content-between align-items-center small dashboard-summary-row">
-                                            <span class="text-muted">Capital due</span>
-                                            <span><?php echo $currency . ' ' . number_format($upcoming_totals[$currency]['capital_cents'] / 100, 2); ?></span>
-                                        </div>
-                                        <div class="d-flex justify-content-between align-items-center small dashboard-summary-row">
-                                            <span class="text-muted">Interest due</span>
-                                            <span><?php echo $currency . ' ' . number_format($upcoming_totals[$currency]['interest_cents'] / 100, 2); ?></span>
-                                        </div>
-                                        <div class="d-flex justify-content-between align-items-center dashboard-summary-total">
-                                            <span class="text-muted">Total due</span>
-                                            <strong class="text-dark"><?php echo $currency . ' ' . number_format($upcoming_totals[$currency]['payment_cents'] / 100, 2); ?></strong>
-                                        </div>
-                                    </div>
-                                <?php endforeach; ?>
+                                <div id="dashboardUpcomingTotals"><?php echo $upcoming_totals_html; ?></div>
                             <?php elseif ($metric === 'paid'): ?>
                                 <?php foreach (['PHP', 'SGD'] as $currency): ?>
                                     <div class="dashboard-currency-summary <?php echo $currency === 'SGD' ? 'mt-2' : ''; ?>">
@@ -406,65 +493,8 @@ $recent_loans = $stmt->fetchAll(PDO::FETCH_ASSOC);
             </div>
         </section>
 
-        <section class="card shadow-sm p-3 p-md-4 mb-4 dashboard-panel">
-            <div class="dashboard-panel-header mb-3">
-                <div>
-                    <h2><i class="bi bi-calendar2-week me-2"></i>Upcoming payments</h2>
-                    <p>Unpaid installments due <?php echo htmlspecialchars($upcoming_period_label, ENT_QUOTES, 'UTF-8'); ?>. Payments due within 3 days are marked near due.</p>
-                </div>
-                <span class="dashboard-count-chip"><?php echo number_format($upcoming_loan_count); ?> loans · <?php echo number_format(count($upcoming_schedule)); ?> installments</span>
-            </div>
-            <?php if (count($upcoming_schedule) > 0): ?>
-                <div class="table-responsive">
-                    <table class="table table-hover align-middle mb-0 dashboard-table">
-                        <thead>
-                            <tr>
-                                <th>Due Date</th>
-                                <th>Customer</th>
-                                <th>Installment</th>
-                                <th class="text-end">Capital</th>
-                                <th class="text-end">Interest</th>
-                                <th class="text-end">Payment</th>
-                                <th>Status</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <?php foreach ($upcoming_schedule as $payment): ?>
-                                <?php $breakdown = $get_installment_breakdown($payment, (int) $payment['payment_number']); ?>
-                                <?php
-                                $payment_due_date = new DateTimeImmutable($payment['due_date'], $today->getTimezone());
-                                $days_until_due = (int) $today->diff($payment_due_date)->format('%r%a');
-                                if ($payment['status'] === 'overdue' || $days_until_due < 0) {
-                                    $display_status = 'Overdue';
-                                    $display_status_class = 'text-bg-danger';
-                                } elseif ($days_until_due <= 3) {
-                                    $display_status = 'Near Due Date';
-                                    $display_status_class = 'text-bg-warning';
-                                } else {
-                                    $display_status = ucfirst($payment['status']);
-                                    $display_status_class = 'text-bg-secondary';
-                                }
-                                ?>
-                                <tr>
-                                    <td><?php echo date('M d, Y', strtotime($payment['due_date'])); ?></td>
-                                    <td><?php echo htmlspecialchars($payment['applicant_name'], ENT_QUOTES, 'UTF-8'); ?></td>
-                                    <td>Payment <?php echo (int) $payment['payment_number']; ?></td>
-                                    <td class="text-end"><?php echo htmlspecialchars($payment['currency'], ENT_QUOTES, 'UTF-8'); ?> <?php echo number_format($breakdown['monthly_principal_cents'] / 100, 2); ?></td>
-                                    <td class="text-end"><?php echo htmlspecialchars($payment['currency'], ENT_QUOTES, 'UTF-8'); ?> <?php echo number_format($breakdown['monthly_interest_cents'] / 100, 2); ?></td>
-                                    <td class="text-end fw-semibold"><?php echo htmlspecialchars($payment['currency'], ENT_QUOTES, 'UTF-8'); ?> <?php echo number_format($breakdown['monthly_payment_cents'] / 100, 2); ?></td>
-                                    <td><span class="badge <?php echo $display_status_class; ?>"><?php echo htmlspecialchars($display_status, ENT_QUOTES, 'UTF-8'); ?></span></td>
-                                </tr>
-                            <?php endforeach; ?>
-                        </tbody>
-                    </table>
-                </div>
-            <?php else: ?>
-                <div class="dashboard-empty-state">
-                    <span><i class="bi bi-calendar-check"></i></span>
-                    <strong>No payments due soon</strong>
-                    <p>There are no unpaid installments due <?php echo htmlspecialchars($upcoming_period_label, ENT_QUOTES, 'UTF-8'); ?>.</p>
-                </div>
-            <?php endif; ?>
+        <section id="dashboardUpcomingPayments" class="card shadow-sm p-3 p-md-4 mb-4 dashboard-panel">
+            <?php echo $upcoming_payments_html; ?>
         </section>
 
         <!-- Recent Applications -->
@@ -533,6 +563,7 @@ $recent_loans = $stmt->fetchAll(PDO::FETCH_ASSOC);
         <script type="application/json" id="dashboardCollectionTrendData"><?php echo json_encode($collection_trend, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT); ?></script>
         <script type="application/json" id="dashboardLoanStatusData"><?php echo json_encode($loan_status_counts, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT); ?></script>
         <script src="../Loan-system/admin_dashboard_charts.js" defer></script>
+        <script src="../Loan-system/admin_dashboard_upcoming.js" defer></script>
     </div>
     
 <?php
